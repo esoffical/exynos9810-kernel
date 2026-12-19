@@ -1,4 +1,4 @@
-name: Build DS-ACK (Android 17 BPF patch)
+name: Build DS-ACK N960F (Android 17 BPF patch)
 
 on:
   workflow_dispatch:
@@ -37,6 +37,28 @@ jobs:
           PY
           git diff kernel/sys.c
 
+      - name: Trim build to G960F (base) + N960F only
+        run: |
+          python3 - <<'PY'
+          s = open("apollo.sh").read()
+          start = s.index("BUILD_ALL(){")
+          end = s.index("# Preconfigured Debug build")
+          new_all = (
+              "BUILD_ALL(){\n"
+              "CR_TARGET=1\nBUILD\n"
+              "export -n \"CONFIG_MACH_EXYNOS9810_STARLTE_EUR_OPEN\"\n"
+              "CR_TARGET=3\nBUILD\n"
+              "export -n \"CONFIG_MACH_EXYNOS9810_CROWNLTE_EUR_OPEN\"\n"
+              "}\n\n"
+          )
+          s = s[:start] + new_all + s[end:]
+          old = 'if [ "$CR_TARGET" = "6" ]; then # Final kernel build'
+          assert old in s, "apollo.sh beklenen halde degil"
+          s = s.replace(old, 'if [ "$CR_TARGET" = "3" ]; then # Final kernel build')
+          open("apollo.sh", "w").write(s)
+          PY
+          bash -n apollo.sh
+
       - name: Download Google Clang r547379
         run: |
           mkdir -p ../compiler/clang-20.0.0-r547379
@@ -55,13 +77,13 @@ jobs:
           TERM: dumb
         run: |
           chmod +x apollo.sh
-          # sirayla: hedef=7 (hepsi), derleyici=4 (Clang 20), SELinux=1 (Permissive),
+          # sirayla: hedef=7 (G960F+N960F), derleyici=4 (Clang 20), SELinux=1 (Permissive),
           # KernelSU=y, Clean=n, ZIP=y
           printf '7\n4\n1\ny\nn\ny\n' | ./apollo.sh
 
       - name: Upload zip
         uses: actions/upload-artifact@v4
         with:
-          name: DS-ACK-android17-bpf
+          name: DS-ACK-N960F-android17-bpf
           path: Apollo/Product/*.zip
           if-no-files-found: error
