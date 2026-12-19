@@ -72,6 +72,9 @@ jobs:
           [ "$ok" = 1 ] || { echo "Clang indirilemedi"; exit 1; }
           bin/clang --version | head -1
 
+      - name: Create output folder (apollo.sh expects it to exist)
+        run: mkdir -p Apollo/Out Apollo/Product
+
       - name: Build (Permissive + KernelSU, all devices, flashable zip)
         env:
           TERM: dumb
