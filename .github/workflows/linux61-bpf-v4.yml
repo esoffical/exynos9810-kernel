@@ -1,4 +1,4 @@
-name: Build Linux 6.1 Kernel for Exynos 9810 (with BPF) – V3 (qemu fix)
+name: Build Linux 6.1 Kernel for Exynos 9810 (with BPF) – V4 (Fixed Download)
 
 on:
   push:
@@ -27,7 +27,6 @@ jobs:
 
       # ============================================================
       # 2. Build araçlarını ve cross-compiler'ı yükle
-      #    (qemu-user-static şart değildir, hata verirse yatkın kalmaz)
       # ============================================================
       - name: Install build dependencies
         run: |
@@ -41,33 +40,63 @@ jobs:
             libelf-dev \
             bc \
             device-tree-compiler
-          # qemu-user-static kurulmazsa (depolarda yoksa) derleme engellenmez.
-          # Sadece qemu-aarch64 için gerekli optional bir araçtır.
+          # qemu-user-static şart değildir; varsa kullan, yoksa atla.
           if ! dpkg -l | grep -q qemu-user-static; then
             echo "⚠️ qemu-user-static not found (optional, for QEMU testing only). Continuing..."
           else
             echo "✓ qemu-user-static installed."
           fi
-          # Cross-compiler PATH'e ekleniyor
           export PATH="${PATH}:/usr/bin/aarch64-linux-gnu-"
           echo "Cross-compiler path: $(which aarch64-linux-gnu-gcc)"
 
       # ============================================================
-      # 3. Linux 6.1 LTS kaynak indir
+      # 3. Linux 6.1 LTS kaynak indir (Düzeltilmiş, robust versiyon)
       # ============================================================
       - name: Download Linux 6.1 source
         run: |
           set -e
           cd ~
-          if [ -d "linux-6.1-source" ]; then
-            echo "linux-6.1-source already present, skipping download."
+          KERNEL_VER="linux-6.1"
+          TARBALL="${KERNEL_VER}.tar.xz"
+          CDN_URL="https://cdn.kernel.org/pub/linux/kernel/v6.x/${TARBALL}"
+          MIRROR_URL="https://mirrors.kernel.org/pub/linux/kernel/v6.x/${TARBALL}"
+
+          echo "-> Attempting to download Linux 6.1 from CDN..."
+          # curl -f: HTTP hatası (404 vb.) durumunda çık, -L: redirect'leri tak
+          if curl -f -L -o "${TARBALL}" "${CDN_URL}" 2>/dev/null; then
+            echo "-> Downloaded from CDN."
           else
-            echo "Downloading Linux 6.1 LTS..."
-            wget -q https://cdn.kernel.org/pub/linux/kernel/v6.x/linux-6.1.tar.xz
-            xz -cd linux-6.1.tar.xz | tar -xJf -
-            rm -f linux-6.1.tar.xz
-            mv linux-6.1 linux-6.1-source
+            echo "-> CDN failed, trying kernel.org mirror..."
+            if curl -f -L -o "${TARBALL}" "${MIRROR_URL}" 2>/dev/null; then
+              echo "-> Downloaded from mirror."
+            else
+              echo "-> ERROR: Could not download Linux 6.1 source from any mirror."
+              echo "-> Available space and network might be the issue."
+              exit 1
+            fi
           fi
+
+          # İndirilen dosyanın xz'li tar olduğunu kontrol et
+          if ! xz -t "${TARBALL}" 2>/dev/null; then
+            echo "-> Downloaded file is not a valid .xz archive! Removing and retrying..."
+            rm -f "${TARBALL}"
+            # Tekrar dene (network glitch olabilir)
+            if curl -f -L -o "${TARBALL}" "${CDN_URL}" 2>/dev/null; then
+              echo "-> Retry successful from CDN."
+            else
+              echo "-> Retry failed. Exiting."
+              exit 1
+            fi
+          fi
+
+          # Kaynakları aç
+          echo "-> Extracting kernel source..."
+          rm -rf "${KERNEL_VER}-source"
+          xz -cd "${TARBALL}" | tar -xJf -
+          mv "${KERNEL_VER}" "${KERNEL_VER}-source"
+          # Temizleme
+          rm -f "${TARBALL}"
+          echo "-> Kernel source ready at ~/linux-6.1-source"
 
       # ============================================================
       # 4. Defconfig uygula
