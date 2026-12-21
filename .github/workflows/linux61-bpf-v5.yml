@@ -1,4 +1,4 @@
-name: Build Linux 6.1 Kernel for Exynos 9810 (with BPF) – V4 (Fixed Download)
+name: Build Linux 6.1 Kernel for Exynos 9810 (with BPF) – V5 (Robust Download)
 
 on:
   push:
@@ -50,7 +50,10 @@ jobs:
           echo "Cross-compiler path: $(which aarch64-linux-gnu-gcc)"
 
       # ============================================================
-      # 3. Linux 6.1 LTS kaynak indir (Düzeltilmiş, robust versiyon)
+      # 3. Linux 6.1 LTS kaynak indir (Çok daha robust)
+      #    - wget kullanıyoruz (curl'den daha güvenilir redirect handling)
+      #    - Dosya kontrolü yapıyoruz
+      #    - Hata durumunda temizlenip workflow durduruluyor
       # ============================================================
       - name: Download Linux 6.1 source
         run: |
@@ -61,41 +64,55 @@ jobs:
           CDN_URL="https://cdn.kernel.org/pub/linux/kernel/v6.x/${TARBALL}"
           MIRROR_URL="https://mirrors.kernel.org/pub/linux/kernel/v6.x/${TARBALL}"
 
-          echo "-> Attempting to download Linux 6.1 from CDN..."
-          # curl -f: HTTP hatası (404 vb.) durumunda çık, -L: redirect'leri tak
-          if curl -f -L -o "${TARBALL}" "${CDN_URL}" 2>/dev/null; then
+          echo "-> Attempting to download Linux 6.1 source from CDN..."
+          # wget --quiet--show-progress için ayarlar
+          # --continue: bağlantı kesintisinde devam et (öldük dosyayı korur)
+          # --timeout=30: 30 saniye içinde indirmeyi sonlandır
+          # --retry-connrefused: bağlantı reddedildiyse retry
+          WGET_OPTS="--quiet --show-progress --timeout=120 --retry-connrefused --waitretry=30"
+
+          # 1. CDN'den dene
+          DL_STATUS=1
+          if wget $WGET_OPTS -O "$TARBALL" "$CDN_URL" 2>&1; then
+            DL_STATUS=0
             echo "-> Downloaded from CDN."
           else
-            echo "-> CDN failed, trying kernel.org mirror..."
-            if curl -f -L -o "${TARBALL}" "${MIRROR_URL}" 2>/dev/null; then
+            echo "-> CDN download failed, trying mirror..."
+            # 2. Mirror'e dene
+            if wget $WGET_OPTS -O "$TARBALL" "$MIRROR_URL" 2>&1; then
+              DL_STATUS=0
               echo "-> Downloaded from mirror."
             else
-              echo "-> ERROR: Could not download Linux 6.1 source from any mirror."
-              echo "-> Available space and network might be the issue."
-              exit 1
+              echo "-> Mirror download failed too."
             fi
           fi
 
-          # İndirilen dosyanın xz'li tar olduğunu kontrol et
-          if ! xz -t "${TARBALL}" 2>/dev/null; then
-            echo "-> Downloaded file is not a valid .xz archive! Removing and retrying..."
-            rm -f "${TARBALL}"
-            # Tekrar dene (network glitch olabilir)
-            if curl -f -L -o "${TARBALL}" "${CDN_URL}" 2>/dev/null; then
-              echo "-> Retry successful from CDN."
-            else
-              echo "-> Retry failed. Exiting."
-              exit 1
-            fi
+          # Dosya var mı kontrolü
+          if [ ! -f "$TARBALL" ]; then
+            echo "-> ERROR: Downloaded file not found!"
+            exit 1
           fi
 
-          # Kaynakları aç
+          # Dosya boyutunu kontrol et (0 bayt olmamalı)
+          SIZE=$(wc -c < "$TARBALL")
+          if [ "$SIZE" -lt 100000 ]; then # 100KB'den küçükse bir şeyler yanlış
+            echo "-> ERROR: Downloaded file is too small (${SIZE} bytes). Removing."
+            rm -f "$TARBALL"
+            exit 1
+          fi
+
+          # xz integrite kontrolü
+          if ! xz -t "$TARBALL" >/dev/null 2>&1; then
+            echo "-> ERROR: Downloaded file is NOT a valid xz archive! Removing."
+            rm -f "$TARBALL"
+            exit 1
+          fi
+
           echo "-> Extracting kernel source..."
           rm -rf "${KERNEL_VER}-source"
-          xz -cd "${TARBALL}" | tar -xJf -
+          xz -cd "$TARBALL" | tar -xJf -
           mv "${KERNEL_VER}" "${KERNEL_VER}-source"
-          # Temizleme
-          rm -f "${TARBALL}"
+          rm -f "$TARBALL"
           echo "-> Kernel source ready at ~/linux-6.1-source"
 
       # ============================================================
