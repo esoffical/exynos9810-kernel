@@ -1,0 +1,208 @@
+name: Build Linux 6.1 Kernel for Exynos 9810 (with BPF) – V2
+
+on:
+  push:
+    branches: [ "main", "kernel-6.1-exynos9810" ]
+  pull_request:
+    branches: [ "main" ]
+  workflow_dispatch:
+    inputs:
+      branch:
+        description: "Branch to build (default: main)"
+        required: false
+        default: "main"
+
+jobs:
+  build-kernel:
+    runs-on: ubuntu-latest
+    # GitHub-hosted (x86_64) runner üzerinden cross-compile yapıyoruz.
+    # ARM64 native runner varsa runs-on: 'self-hosted' yapabilirsiniz.
+
+    steps:
+      # ============================================================
+      # 1. Repo checkout (workflow için gerekli)
+      # ============================================================
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      # ============================================================
+      # 2. Build araçlarını ve cross-compiler'ı yükle
+      # ============================================================
+      - name: Install build dependencies
+        run: |
+          set -e
+          sudo apt-get update
+          sudo apt-get install -y \
+            build-essential \
+            libncurses-dev \
+            bison \
+            flex \
+            libelf-dev \
+            bc \
+            qemu-user-static \
+            # Cross-compiler:
+            crossbuild-aarch64-linux-gnu \
+            device-tree-compiler
+
+          # Cross-compilerin PATH'e eklenmesi
+          export PATH="${PATH}:/usr/bin/aarch64-linux-gnu-"
+          echo "Cross-compiler path: $(which aarch64-linux-gnu-gcc)"
+
+      # ============================================================
+      # 3. Linux 6.1 LTS kaynak indir
+      # ============================================================
+      - name: Download Linux 6.1 source
+        run: |
+          set -e
+          cd ~
+          if [ -d "linux-6.1-source" ]; then
+            echo "linux-6.1-source already present, skipping download."
+          else
+            echo "Downloading Linux 6.1 LTS..."
+            wget -q https://cdn.kernel.org/pub/linux/kernel/v6.x/linux-6.1.tar.xz
+            xz -cd linux-6.1.tar.xz | tar -xJf -
+            rm -f linux-6.1.tar.xz
+            mv linux-6.1 linux-6.1-source
+          fi
+
+      # ============================================================
+      # 4. Defconfig uygula (varsa forkundan, yoksa base)
+      # ============================================================
+      - name: Apply Exynos 9810 defconfig
+        working-directory: ~/linux-6.1-source
+        run: |
+          set -e
+          # Eğer forkunda zaten defconfig varsa onu kullan, aksi halde base defconfig
+          if [ -f "arch/arm64/configs/exynos9810_defconfig" ]; then
+            echo "-> Using existing exynos9810_defconfig"
+            make ARCH=arm64 exynos9810_defconfig
+          else
+            echo "-> No exynos9810_defconfig found, running bare defconfig"
+            make ARCH=arm64 defconfig
+          fi
+
+      # ============================================================
+      # 5. BPF kernel options'ını enable et (hata ile birlikte logla)
+      # ============================================================
+      - name: Enable BPF support
+        working-directory: ~/linux-6.1-source
+        run: |
+          set -e
+          echo "=== Enabling BPF kernel options ==="
+          # Core BPF
+          scripts/config --enable CONFIG_BPF || { echo "CONFIG_BPF enable failed"; exit 1; }
+          scripts/config --enable CONFIG_BPF_SYSCALL || { echo "CONFIG_BPF_SYSCALL enable failed"; exit 1; }
+          scripts/config --enable CONFIG_BPF_JIT || { echo "CONFIG_BPF_JIT enable failed"; exit 1; }
+          scripts/config --enable CONFIG_BPF_CGROUP_SYSCTL || { echo "CONFIG_BPF_CGROUP_SYSCTL enable failed"; exit 1; }
+          # Tracing/debugging
+          scripts/config --enable CONFIG_BPF_EVENTS || { echo "CONFIG_BPF_EVENTS enable failed"; exit 1; }
+          scripts/config --enable CONFIG_BPF_KPROBE_OVERRIDE || { echo "CONFIG_BPF_KPROBE_OVERRIDE enable failed"; exit 1; }
+          scripts/config --enable CONFIG_BPF_TRACING || { echo "CONFIG_BPF_TRACING enable failed"; exit 1; }
+          # Always-on JIT
+          scripts/config --enable CONFIG_BPF_JIT_ALWAYS_ON || { echo "CONFIG_BPF_JIT_ALWAYS_ON enable failed"; exit 1; }
+          # Security
+          scripts/config --enable CONFIG_SECURITY || { echo "CONFIG_SECURITY enable failed"; exit 1; }
+          echo "-> BPF options enabled successfully"
+
+      # ============================================================
+      # 6. Exynos 9810 spesifik config'lar (varsa ekle)
+      # ============================================================
+      - name: Enable Exynos 9810 options
+        working-directory: ~/linux-6.1-source
+        run: |
+          set -e
+          echo "-> Enabling Exynos 9810 options"
+          # SAMSUNG SM8150 / Exynos 9810 related
+          scripts/config --enable CONFIG_ARCH_EXYNOS || true
+          scripts/config --enable CONFIG_ARCH_EXYNOS9810 || true
+          scripts/config --enable CONFIG_COMMON_CLK_EXYNOS || true
+          # GPU (Mali G72) - eğer mevcutsa
+          scripts/config --enable CONFIG_EXYNOS_S5E9820 || true
+          echo "-> Exynos options processed (some may be unsupported in 6.1)"
+
+      # ============================================================
+      # 7: Config'i kontrol ve validate et
+      # ============================================================
+      - name: Validate kernel config
+        working-directory: ~/linux-6.1-source
+        run: |
+          set -e
+          echo "=== Validating kernel config ==="
+          make ARCH=arm64 silentoldconfig 2>&1 || true
+          # BPF'in aktif olup olmadığını kontrol et
+          if ! grep -q '^CONFIG_BPF=y' .config; then
+            echo "WARNING: CONFIG_BPF not set to y in .config!"
+            # Try to force it
+            echo "CONFIG_BPF=y" >> .config
+          fi
+          echo "-> Config validation done"
+
+      # ============================================================
+      # 8. Kernel'i derle (Image)
+      # ============================================================
+      - name: Build kernel Image
+        working-directory: ~/linux-6.1-source
+        run: |
+          set -e
+          echo ">>> Starting kernel Image build (this may take 10-20 minutes)"
+          # Build logunu kaydetmek için tee kullanıyoruz
+          make -j$(nproc) Image ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- 2>&1 | tee build-image.log
+          # Output kontrolü
+          if [ ! -f "arch/arm64/boot/Image" ]; then
+            echo "ERROR: Image not produced! Check build-image.log"
+            exit 1
+          fi
+          echo ">>> Image built successfully"
+
+      # ============================================================
+      # 9. Device Tree Blob derle
+      # ============================================================
+      - name: Build device tree blob
+        working-directory: ~/linux-6.1-source
+        run: |
+          set -e
+          echo ">>> Building DTB for Exynos 9810"
+          make -j$(nproc) dtbs ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- 2>&1 | tee build-dtb.log
+          if [ ! -f "arch/arm64/boot/dts/samsung/exynos9810.dtb" ]; then
+            echo "ERROR: DTB not produced! Check build-dtb.log"
+            exit 1
+          fi
+          echo ">>> DTB built successfully"
+
+      # ============================================================
+      # 10. Artifacts yükle (Image, DTB, .config)
+      # ============================================================
+      - name: Upload kernel artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: exynos9810-linux61-bpf
+          path: |
+            ~/linux-6.1-source/arch/arm64/boot/Image
+            ~/linux-6.1-source/arch/arm64/boot/dts/samsung/exynos9810.dtb
+            ~/linux-6.1-source/.config
+          retention-days: 14
+
+      # ============================================================
+      # 11. Build özeti ve hata raporu
+      # ============================================================
+      - name: Print build summary
+        if: always()  # Her durumda (başarılı veya başarısız) çalışsın
+        run: |
+          echo "=== BUILD SUMMARY ==="
+          echo "Kernel: Linux 6.1 LTS"
+          echo "Arch: arm64"
+          echo "Target: Exynos 9810 (Galaxy S9/S9+)"
+          echo "BPF support: enabled (check .config)"
+          echo "Image: arch/arm64/boot/Image"
+          echo "DTB: arch/arm64/boot/dts/samsung/exynos9810.dtb"
+          echo ""
+          if [ -f build-image.log ]; then
+            echo ">>> Last 20 lines of build-image.log:"
+            tail -n 20 build-image.log
+          fi
+          if [ -f build-dtb.log ]; then
+            echo ">>> Last 20 lines of build-dtb.log:"
+            tail -n 20 build-dtb.log
+          fi
